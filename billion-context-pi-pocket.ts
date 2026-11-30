@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
-    AgentDoc, CompactionTask, defineDoc, defineExtension, defineTool, GenerationTask, hook, LiveDoc, section, ToolTask,
+    AgentDoc, CompactionTask, type ConversationId, defineDoc, defineExtension, defineTool, GenerationTask, hook, LiveDoc, section, ToolTask,
 } from "@earendil-works/pi-durable";
 
 export const pocketApi = 1;
@@ -44,6 +44,7 @@ const { ContextEpochStore, sameMarker } = await ownModule("context.mjs");
 const { selectContext } = await ownModule("selection.mjs", ["context.mjs"]);
 const { UpdateState, installedSource } = await ownModule("updates.mjs");
 const bridgeModule = await ownModule("bridge.ts", ["identity.mjs"]);
+const { DECLINE_COMPACTION }: typeof import("./billion-context-pi-pocket/bridge.ts") = bridgeModule;
 export const CHECKPOINT_KEY = bridgeModule.CHECKPOINT_KEY;
 export const branchEntries = bridgeModule.branchEntries;
 export const decompressToFile = bridgeModule.decompressToFile;
@@ -53,7 +54,7 @@ export const importPiState = bridgeModule.importPiState;
 type OffBehavior = "keep-summaries" | "restore-history";
 type Host = {
     dataDir: string;
-    notice(level: "info" | "warning" | "error", message: string, conversationId?: string): void;
+    notice(level: "info" | "warning" | "error", message: string, conversationId?: ConversationId): void;
     registerPiSessionCompanion?(companion: {
         suffix: string;
         label: string;
@@ -327,7 +328,6 @@ export default function billionContextPiPocket(host: Host, web?: any) {
     }
     const tools = contract.tools.map((tool: any) => Object.assign(defineTool({
         name: tool.name, description: tool.description, parameters: tool.parameters,
-        annotations: { ...tool.annotations, readOnlyHint: CONTEXT_ONLY.has(tool.name) },
         ...(tool.name === "compress" || tool.name === "decompress" ? { replay: "unsafe" as const } : {}),
         async execute(params: any, api: any, context: any) {
             const mode = await profile(api, api.conversationId, context);
@@ -343,7 +343,10 @@ export default function billionContextPiPocket(host: Host, web?: any) {
             }
             return value.extension.tools.find((candidate: any) => candidate.name === tool.name).execute(params, api, context);
         },
-    }), { subagents: "always" as const }));
+    }), {
+        annotations: { ...tool.annotations, readOnlyHint: CONTEXT_ONLY.has(tool.name) },
+        subagents: "always" as const,
+    }));
     const generation = hook(GenerationTask, {
         async beforeRequest(request: any, api: any, context: any) {
             const sid = String(api.conversationId);
@@ -360,7 +363,7 @@ export default function billionContextPiPocket(host: Host, web?: any) {
                 return { messages: withPrompt(request.messages, "Billion context is not installed. Do not use its tools. The owner can install it through Menu → Billion context.") };
             }
             requestKeys.set(taskKey(api), value.key);
-            const level = mode.enabled ? web?.setting?.("contextRetention") : undefined;
+            const level: unknown = mode.enabled ? web?.setting?.("contextRetention") : undefined;
             const retention = level === "more" || level === "most" ? RETENTION[level] : undefined;
             value.options.nudgeGrowthTokens = retention?.growthTokens;
             await value.extension.prepare(request, api, context);
@@ -410,14 +413,14 @@ export default function billionContextPiPocket(host: Host, web?: any) {
         },
     } as any);
     const compaction = hook(CompactionTask, {
-        async beforeCompact(request: any, api: any, context: any) {
+        async beforeCompact(request, api, context) {
             const mode = await profile(api, api.conversationId, context);
             if (!mode.enabled && mode.offBehavior === "restore-history") return undefined;
             const value = await kernel(api.conversationId, api, context);
-            if (!value) return await protectMissingRuntime(api.conversationId) ? { decline: true } : undefined;
+            if (!value) return await protectMissingRuntime(api.conversationId) ? DECLINE_COMPACTION : undefined;
             return value.compaction.beforeCompact(request, api, context);
         },
-    } as any);
+    });
     // Clear the historical persisted BCP section. Its current text is supplied in beforeRequest,
     // after the raw prefix is known. Prompt sections expose document reads, not the current history.
     const prompt = section("billion_context", () => undefined, { tag: false });

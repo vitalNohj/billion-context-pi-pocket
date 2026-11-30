@@ -8,13 +8,18 @@ import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { dropInFolder, ENTRY } from './fixtures.ts';
 const pocket = process.env.PI_POCKET_CHECKOUT;
-const skip = pocket && existsSync(join(pocket, 'test/helpers.ts')) ? false : 'set PI_POCKET_CHECKOUT to a Pi Pocket checkout';
-if (process.env.CI && skip) throw new Error(String(skip));
+const hasCheckout = pocket !== undefined && existsSync(join(pocket, 'test/helpers.ts'));
+if (process.env.CI && !hasCheckout) throw new Error('set PI_POCKET_CHECKOUT to a Pi Pocket checkout');
+const runnerPath = hasCheckout ? ['packages/runner/src/runner.ts', 'src/runner/runner.ts']
+    .map(file => join(pocket!, file)).find(existsSync) : undefined;
+const skip = !hasCheckout ? 'set PI_POCKET_CHECKOUT to a Pi Pocket checkout'
+    : !runnerPath ? 'this Pi Pocket checkout does not include linked runners' : false;
 const text = (messages: readonly any[]) => messages.map(message => JSON.stringify(message.content)).join('\n');
 
 test('linked runner keeps aliased compression through forks/restart and guarded exports stay on its computer', { skip, timeout: 90000 }, async t => {
     const h = await import(join(pocket!, 'test/helpers.ts'));
-    const { Runner } = await import(join(pocket!, 'src/runner/runner.ts'));
+    assert.ok(runnerPath);
+    const { Runner } = await import(runnerPath);
     const { fauxAssistantMessage, fauxText, fauxToolCall } = await import(join(pocket!, 'node_modules/@earendil-works/pi-ai/dist/providers/faux.js'));
     const computer = join(h.root, 'linked-computer');
     mkdirSync(computer);
@@ -69,8 +74,9 @@ test('linked runner keeps aliased compression through forks/restart and guarded 
     await app.setExtensionEnabled(h.owner(app), 'guard.ts', true);
     const { code } = app.runners.makeCode('Migration test computer', h.owner(app).id);
     // Newer Pocket versions test the secure link with temporary keys; 0.27 redeems the code directly.
-    const secureLink = join(pocket!, 'src/runner/secure-link.ts');
-    const { linkInProcess } = existsSync(secureLink) ? await import(secureLink) : {};
+    const secureLink = ['src/server/runner-link/secure-link.ts', 'src/runner/secure-link.ts']
+        .map(file => join(pocket!, file)).find(existsSync);
+    const { linkInProcess } = secureLink ? await import(secureLink) : {};
     const linked = linkInProcess ? linkInProcess(app.runners.redeem.bind(app.runners), code) : app.runners.redeem(code);
     const runnerOptions = { link: { server: `http://127.0.0.1:${(server.address() as any).port}`, ...linked },
         version: 'test', cwd: computer, log() {}, retryMs: [50, 100, 200], ask: async () => ({ allow: true }) };

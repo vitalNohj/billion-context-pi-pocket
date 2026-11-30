@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
     AgentDoc,
     CompactionTask,
+    type ConversationId,
     defineExtension,
     defineTool,
     GenerationTask,
@@ -26,6 +27,9 @@ import {
 } from "@earendil-works/pi-durable";
 
 export const CHECKPOINT_KEY = "pocketBcpCheckpoint";
+
+// Pi Durable 1.6 checks for `decline`; 1.7 checks `kind`. Each ignores the other field.
+export const DECLINE_COMPACTION = { kind: "decline", decline: true } as const;
 
 // ---- fork checkpoints ----
 
@@ -318,7 +322,7 @@ export function importPiState(
 
 type Level = "info" | "warning" | "error";
 /** The part of Pi Pocket's host this uses. */
-type Host = { dataDir: string; notice(level: Level, message: string, conversationId?: string): void };
+type Host = { dataDir: string; notice(level: Level, message: string, conversationId?: ConversationId): void };
 type Handler = (event: any, ctx: any) => unknown;
 type PiTool = {
     name: string;
@@ -529,14 +533,15 @@ export function createBridge(host: Host, bcp: any, version: string, options: Bri
         return { cwd, model: ref === undefined ? undefined : models.getModel(ref.provider, ref.modelId) };
     }
 
-    function ctxFor(conversationId: string, model: unknown, cwd: string | undefined) {
+    function ctxFor(id: ConversationId, model: unknown, cwd: string | undefined) {
+        const conversationId = String(id);
         const file = sessionFile(conversationId);
         const branch = () => branches.get(conversationId) ?? [];
         const notify = (message: string, level?: string) =>
             host.notice(
                 level === "error" ? "error" : level === "warning" ? "warning" : "info",
                 String(message),
-                conversationId,
+                id,
             );
         return {
             cwd: cwd ?? process.cwd(),
@@ -588,7 +593,7 @@ export function createBridge(host: Host, bcp: any, version: string, options: Bri
 
     async function contextFor(hookApi: any, context: unknown) {
         const { model, cwd } = await modelOf(hookApi, hookApi.models, hookApi.conversationId, context);
-        const ctx = ctxFor(String(hookApi.conversationId), model, cwd);
+        const ctx = ctxFor(hookApi.conversationId, model, cwd);
         await start(String(hookApi.conversationId), ctx);
         return ctx;
     }
@@ -625,7 +630,7 @@ export function createBridge(host: Host, bcp: any, version: string, options: Bri
         async (input: any) => {
             const ref = input.agent?.model as { provider: string; modelId: string } | undefined;
             const model = ref === undefined ? undefined : { provider: ref.provider, id: ref.modelId };
-            const ctx = ctxFor(String(input.conversationId), model, input.agent?.cwd);
+            const ctx = ctxFor(input.conversationId, model, input.agent?.cwd);
             await start(String(input.conversationId), ctx);
             let text = "";
             for (const result of await fire("before_agent_start", { systemPrompt: "", prompt: "" }, ctx)) {
@@ -650,13 +655,13 @@ export function createBridge(host: Host, bcp: any, version: string, options: Bri
                 const source = restoreCheckpoint(sessionFile(sid), request.messages, entries, version, deriveChildState, options.contextId, { ...options, sid });
                 if (source !== undefined) {
                     started.delete(sid);
-                    host.notice("info", `Restored compression inherited from session ${source}.`, sid);
+                    host.notice("info", `Restored compression inherited from session ${source}.`, hookApi.conversationId);
                 }
             } catch (error) {
                 host.notice(
                     "warning",
                     `Could not restore inherited compression; replaying its compress calls instead: ${String(error)}`,
-                    sid,
+                    hookApi.conversationId,
                 );
             }
             prepared.add(sid);
@@ -726,7 +731,7 @@ export function createBridge(host: Host, bcp: any, version: string, options: Bri
                     }
                 } catch (error) {
                     // The compression is already made: a checkpoint failure must not fail the tool call.
-                    host.notice("warning", `Could not save the fork checkpoint: ${String(error)}`, sid);
+                    host.notice("warning", `Could not save the fork checkpoint: ${String(error)}`, hookApi.conversationId);
                 }
             }
             return next;
@@ -734,14 +739,14 @@ export function createBridge(host: Host, bcp: any, version: string, options: Bri
     } as any);
 
     const compaction = hook(CompactionTask, {
-        beforeCompact: async (input: any, hookApi: any, context: any) => {
+        beforeCompact: async (input, hookApi, context) => {
             const ctx = await contextFor(hookApi, context);
             for (const result of await fire("session_before_compact", { reason: input.reason }, ctx)) {
-                if ((result as { cancel?: boolean } | undefined)?.cancel === true) return { decline: true as const };
+                if ((result as { cancel?: boolean } | undefined)?.cancel === true) return DECLINE_COMPACTION;
             }
             return undefined;
         },
-    } as any);
+    });
 
     return Object.assign(defineExtension({
         name: extensionName,
