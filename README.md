@@ -31,7 +31,7 @@ The default Pocket data folder is `~/.pi-pocket`; a desktop installation can use
 
 Use only one copy of the extension. If you already have it, update the existing entry rather than enabling a second entry with the same tools.
 
-The extension uses Pocket's public extension API and packages. It does not require a Pocket fork or changes to Pocket's source code. The current minimum compatibility target is Pocket 0.27.0; tests also cover the current development installation.
+The extension uses Pocket's public extension API and packages. It does not require a Pocket fork or changes to Pocket's source code. The minimum compatibility target remains Pocket 0.27.0. Tests also cover Pocket 0.31.1 with Pi Durable 1.7.0 and the Pocket 0.30.1 fork with Pi Durable 1.6.0.
 
 ## The Billion context menu
 

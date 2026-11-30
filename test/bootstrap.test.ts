@@ -2,7 +2,7 @@
  * a clean checkout obtains the exact verified release archive once as test data before installing fetch counters. */
 import { pinArchiveCache } from "./env.ts";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -369,6 +369,46 @@ test("normal Pocket compaction while Off starts a new ACP epoch without reviving
         assert.doesNotMatch(textOf(trace.messages), /OLD_LOG_B/);
         assert.equal(saved(dataDir, fork.id).value.blocks.length, 1);
     });
+});
+
+test("native compaction declines over saved compression before and after installing the pinned program", { skip, timeout: 30_000 }, async () => {
+    await withFreshInstall("compaction-during-upgrade", async (fixture) => {
+        const id = await h.newSession(fixture.app);
+        await say(fixture.app, id, "read A");
+        await say(fixture.app, id, "fold A");
+        const original = saved(fixture.directory, id);
+        assert.equal(original.value.blocks.length, 1);
+        const originalBytes = readFileSync(original.file);
+
+        // Simulate replacing a bundled drop-in with the thin drop-in before the owner installs the program.
+        renameSync(join(fixture.directory, "extensions", FILES, `billion-context-pi-${legacyRuntimeVersion()}`),
+            join(fixture.directory, "old-program"));
+        await fixture.reopen();
+        fixture.app.settings.applyOverrides({ compaction: { enabled: true, keepRecentTokens: 50 } });
+        const conversation = await fixture.app.harness.conversation(id, h.context);
+        await withApi(fixture.app, async (api) => {
+            assert.equal((await api(`status/${id}`)).runtime.state, "absent");
+            async function assertDeclined(why: string) {
+                const nativeBefore = trace.native;
+                const task = await fixture.app.harness.waitForTask(await conversation.compact(undefined, h.context), h.context);
+                assert.equal(task.state.outcome.status, "completed");
+                assert.deepEqual(task.state.outcome.result, {}, why);
+                assert.equal(trace.native, nativeBefore, "no native summarization request was made");
+                assert.deepEqual(readFileSync(original.file), originalBytes, "the saved compression is untouched");
+            }
+            await assertDeclined("saved blocks are protected while the program is missing");
+            assert.equal((await api("runtime/install", {})).runtime.version, pin.version);
+            await assertDeclined("the installed program still declines native compaction");
+            await say(fixture.app, id, "continue");
+            assert.match(textOf(trace.messages), /SUMMARY_A/);
+            assert.doesNotMatch(textOf(trace.messages), /OLD_LOG_A/);
+            await say(fixture.app, id, "read B");
+            await say(fixture.app, id, "fold B");
+            assert.equal(saved(fixture.directory, id).value.blocks.length, 2);
+            assert.match(textOf(trace.messages), /SUMMARY_B/);
+            assert.doesNotMatch(textOf(trace.messages), /OLD_LOG_B/);
+        });
+    }, true);
 });
 
 test("New context with an identical opening never reuses the previous ACP state", { skip, timeout: 30_000 }, async t => {
