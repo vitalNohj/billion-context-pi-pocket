@@ -116,7 +116,7 @@ function markerValue(value) {
 }
 
 const currentName = /^[1-9][0-9]*\.json(?![\s\S])/;
-const epochName = /^([1-9][0-9]*)\.[0-9]+\.json(?![\s\S])/;
+const epochName = /^([1-9][0-9]*)\.([0-9]+)\.json(?![\s\S])/;
 const emptyRoots = () => ({ current: new Set(), epochs: new Set() });
 const proofFileHash = name => name.endsWith('.json') && HEX.test(name.slice(0, -5)) ? name.slice(0, -5) : undefined;
 const isRoot = (hash, roots) => roots.current.has(hash) || roots.epochs.has(hash);
@@ -152,7 +152,7 @@ export async function* proofEntries(root, signal) {
 }
 export function proofDisposition(name, info, roots, cutoff) {
     const hash = proofFileHash(name);
-    if (!hash || !info.isFile() || info.nlink !== 1) return 'unrecognized';
+    if (!hash || !info.isFile() || info.nlink !== 1 || info.size === 0 || info.size > MAX_PROOF) return 'unrecognized';
     if (roots.current.has(hash)) return 'current';
     if (roots.epochs.has(hash)) return 'epoch';
     return info.mtimeMs >= cutoff ? 'recent' : 'toDelete';
@@ -269,21 +269,23 @@ export class ContextEpochStore {
             return next;
         });
     }
-    async archived(id, boundary) {
+    async *archived(id, boundary) {
         this.file(id);
         const folder = join(this.root, 'epochs');
-        if (!await directory(folder, false)) return [];
-        const markers = [];
-        for (const name of await readdir(folder)) {
-            if (epochName.exec(name)?.[1] !== String(id)) continue;
+        if (!await directory(folder, false)) return;
+        const candidates = (await readdir(folder)).flatMap(name => {
+            const match = epochName.exec(name);
+            return match?.[1] === String(id) ? [{ name, epoch: Number(match[2]) }] : [];
+        }).sort((a, b) => b.epoch - a.epoch);
+        // Resolve one proof at a time. The caller can stop after the first usable epoch.
+        for (const { name } of candidates) {
             const resolved = await this.#resolveMarker(id, async () => {
                 const marker = await readMarker(join(folder, name));
                 if (name !== `${id}.${marker.epoch}.json`) throw new Error('Invalid archived context epoch');
                 if (marker.proof && marker.boundary === boundary) return marker;
             });
-            if (resolved) markers.push(resolved);
+            if (resolved) yield resolved;
         }
-        return markers.sort((a, b) => b.epoch - a.epoch);
     }
     async fits(id, marker, instances) {
         if (!marker.proof) return false;

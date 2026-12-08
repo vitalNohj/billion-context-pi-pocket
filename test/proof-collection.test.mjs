@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import fs, { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
+import fs, { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, truncate, unlink, utimes, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { ContextEpochStore, PROOF_GRACE_MS } from '../billion-context-pi-pocket/context.mjs';
-import { applyProofPlan, planProofs } from '../scripts/collect-proofs.mjs';
+import { applyProofPlan, planProofs } from '../scripts/proof-collector.mjs';
 
 const A = 'live-aaaaaaaaaaaaaaaa', B = 'live-bbbbbbbbbbbbbbbb';
 const prefix = [`${A}:1`, `${B}:2`];
@@ -66,13 +66,18 @@ test('sweep keeps both indexes as roots, age grace, and unknown entries', async 
     const linkName = join(proofs, `${'a'.repeat(64)}.json`);
     const hardlink = join(proofs, `${'b'.repeat(64)}.json`);
     const directory = join(proofs, `${'c'.repeat(64)}.json`);
+    const oversized = join(proofs, `${'d'.repeat(64)}.json`);
+    const empty = join(proofs, `${'e'.repeat(64)}.json`);
     await writeFile(sidecar, 'KEEP_STATE');
     await writeFile(unknown, 'KEEP_UNKNOWN');
+    await writeFile(oversized, '');
+    await truncate(oversized, 128 * 1024 * 1024 + 1);
+    await writeFile(empty, '');
     await symlink(sidecar, linkName);
     await link(sidecar, hardlink);
     await mkdir(directory);
     await writeFile(join(directory, 'nested'), 'KEEP_NESTED');
-    for (const path of [unknown, hardlink, directory, sidecar]) await age(path);
+    for (const path of [unknown, hardlink, directory, sidecar, oversized, empty]) await age(path);
 
     const bytes = (await stat(object(discard))).size;
     assert.deepEqual(await store.collectProofs(), { count: 1, bytes });
@@ -83,6 +88,8 @@ test('sweep keeps both indexes as roots, age grace, and unknown entries', async 
     assert.equal(await readFile(hardlink, 'utf8'), 'KEEP_STATE');
     assert.equal(await readFile(sidecar, 'utf8'), 'KEEP_STATE');
     assert.equal(await readFile(join(directory, 'nested'), 'utf8'), 'KEEP_NESTED');
+    assert.ok(await stat(oversized));
+    assert.ok(await stat(empty));
     assert.equal((await store.read(12)).epoch, 0);
 });
 
@@ -187,13 +194,34 @@ test('a reader can finish reading an opened proof after publication and unlink',
 test('archive fitting uses the validated snapshot after its epoch pointer moves', async t => {
     const { store, object } = await fixture(t);
     const before = await initial(store, 12);
-    const [held] = await store.archived(12, before.boundary);
+    const candidates = store.archived(12, before.boundary);
+    const { value: held } = await candidates.next();
+    await candidates.return();
     await age(object(before));
     await grown(store, 12);
     assert.equal((await store.collectProofs()).count, 1);
     await assert.rejects(stat(object(before)), { code: 'ENOENT' });
     assert.equal(await store.fits(12, held, [[A, '1']]), true);
     assert.equal(await store.fits(12, held, [[B, '2']]), false);
+});
+
+test('archive lookup resolves proofs newest first without reading unused candidates', async t => {
+    const { store, object } = await fixture(t);
+    const first = await initial(store, 12);
+    const middle = await store.repair(12, 2, prefix.slice(0, 1), [[A, '1']]);
+    const latest = await store.repair(12, 10, prefix.slice(0, 1), [[A, '1']]);
+    const files = new Set([first, middle, latest].map(object));
+    const opened = [];
+    intercept(t, 'open', (open, path, ...args) => {
+        if (files.has(path)) opened.push(path);
+        return open(path, ...args);
+    });
+    const candidates = store.archived(12, first.boundary);
+    const { value: candidate } = await candidates.next();
+    assert.equal(candidate.epoch, 10);
+    assert.equal(await store.fits(12, candidate, [[A, '1']]), true);
+    await candidates.return();
+    assert.deepEqual(opened, [object(latest)]);
 });
 
 test('CLI defaults to dry-run and refuses apply without acknowledgement or with a Pocket lock', async t => {
