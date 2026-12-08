@@ -541,28 +541,41 @@ export default function billionContextPiPocket(host: Host, web?: any) {
         }, { conversation: "source" });
     }
     // The program must already be installed. Continuing a Pi session never downloads code.
-    if (typeof host.registerPiSessionCompanion === "function") {
-        const unregister = host.registerPiSessionCompanion({
-            suffix: ".acp.json",
-            label: "Compression state",
-            async continued(input) {
-                const value = await runtime();
-                if (!value) return "Compression state was not imported because billion-context-pi is not installed. Install it from Menu → Billion context before continuing a compressed Pi session. The copied history is still available.";
-                const sid = String(input.conversationId);
-                const boundary = await epochs.read(sid);
-                await mkdir(stateDir, { recursive: true, mode: 0o700 });
-                const target = statePath(stateDir, sid, boundary.epoch).slice(0, -".acp.json".length);
-                const imported = bridgeModule.importPiState(input.companion, input.entries, target, value.module.deriveChildState);
-                if (imported !== undefined) {
-                    kernels.delete(sid);
-                    return `Imported compression from Pi: ${imported.blocks} blocks.`;
-                }
-                if ((bridgeModule.readState(input.piFile)?.blocks.length ?? 0) > 0) {
-                    return "Pi's compression state did not match this copy; billion-context-pi replays its compress calls instead.";
-                }
-            },
-        });
-        web?.onDispose(unregister);
+    const unregister = host.registerPiSessionCompanion?.({
+        suffix: ".acp.json",
+        label: "Compression state",
+        async continued(input) {
+            const value = await runtime();
+            if (!value) return "Compression state was not imported because billion-context-pi is not installed. Install it from Menu → Billion context before continuing a compressed Pi session. The copied history is still available.";
+            const sid = String(input.conversationId);
+            const boundary = await epochs.read(sid);
+            await mkdir(stateDir, { recursive: true, mode: 0o700 });
+            const target = statePath(stateDir, sid, boundary.epoch).slice(0, -".acp.json".length);
+            const imported = bridgeModule.importPiState(input.companion, input.entries, target, value.module.deriveChildState);
+            if (imported !== undefined) {
+                kernels.delete(sid);
+                return `Imported compression from Pi: ${imported.blocks} blocks.`;
+            }
+            if ((bridgeModule.readState(input.piFile)?.blocks.length ?? 0) > 0) {
+                return "Pi's compression state did not match this copy; billion-context-pi replays its compress calls instead.";
+            }
+        },
+    });
+    if (typeof web?.onDispose === "function") {
+        const stop = new AbortController();
+        const interval = 6 * 60 * 60 * 1000;
+        let timer = setTimeout(sweep, 5_000).unref();
+        async function sweep() {
+            try {
+                const removed = await epochs.collectProofs({ signal: stop.signal });
+                if (removed?.count) console.info(`[billion-context-proofs] Removed ${removed.count} unreferenced proofs (${removed.bytes} bytes)`);
+            } catch (error) {
+                if (!stop.signal.aborted) console.warn("[billion-context-proofs] Collection failed:", error);
+            } finally {
+                if (!stop.signal.aborted) timer = setTimeout(sweep, interval).unref();
+            }
+        }
+        web.onDispose(() => { stop.abort(); clearTimeout(timer); unregister?.(); });
     }
     return defineExtension({ name: extensionName, tools, sections: [prompt], hooks: [generation, toolHooks, compaction] });
 }

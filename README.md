@@ -156,6 +156,23 @@ This is separate from `stateDir`, which contains ACP's saved compression and che
 
 The upstream self-updater is disabled with `ACP_AUTO_UPDATE=0`. Pocket forks use `PI_ACP_FORK_HOST=1`. The integration ignores upstream terminal UI commands/renderers and does not expose its late-registered delegate tools.
 
+## Proof storage and cleanup
+
+A chat can produce a new proof as its history grows. Collection keeps every proof named by a current or epoch marker, including markers for archived chats. It also keeps proofs at least as recent as the 24-hour grace window and leaves unfamiliar names, links, and subdirectories alone. It never removes markers, chat history, ACP state, or checkpoints.
+
+The extension sweeps in the background shortly after startup and then every 6 hours. A superseded proof becomes eligible only after it loses its last pointer and is old enough. Publication and deletion share a store lock. The sweep also keeps proofs published since its scan began, even if a publish reuses an old file. It syncs the index directories before removing old proofs. Readers open their proof under the same lock, and an archive lookup can keep using its validated proof after the marker moves. A collection failure is logged, not returned to a chat request. Restart Pocket when first upgrading from a version without collection: a hot reload in a process that used the old code leaves automatic collection disabled. Stop Pocket before downgrading, too.
+
+To check or clear a backlog by hand, run this script from the repository. Pass the directory that directly contains `contexts/`, not the separate ACP state directory. Some older installations stored `contexts/` under `<Pocket data>/bcp/`.
+
+```sh
+node scripts/collect-proofs.mjs ~/.pi-pocket/billion-context-pi-pocket-runtime --dry-run
+node scripts/collect-proofs.mjs ~/.pi-pocket/billion-context-pi-pocket-runtime --apply --server-stopped
+```
+
+Dry run is the default. It lists counts, file sizes, and allocated bytes without modifying the store. The `current` count includes proofs also named by an epoch marker; `epoch` counts only the remaining epoch references. A dry run of a running store is an estimate, not a deletion list. Candidate proof files are single-link regular files with 64 lowercase hex digits and a `.json` suffix. The tool does not read their contents or descend into subdirectories. Use `--grace-hours <hours>` to change the offline grace period.
+
+For `--apply`, stop both the server and its launcher and keep all writers stopped until the command completes. The script refuses to apply if `harness.lock` or `launcher.lock` is present in the parent Pocket data directory, even if the lock looks stale. Lock absence does not replace the operator's `--server-stopped` confirmation. The script re-reads both indexes before deleting and rechecks each candidate's file type and age. It reports actual deletions separately from the initial estimate. If the filesystem cannot sync a directory, neither collector deletes proofs; dry run still works. A smaller or incremental proof format could reduce write traffic; it is separate from collection.
+
 ## Updates and gallery review
 
 The **Refresh pins** GitHub workflow checks published npm releases every 6 hours. It verifies provenance and licenses, captures the tool contract, and runs the tests before updating this repository. It does not modify upstream's program code, mirror every upstream source commit, or publish an incompatible tool schema automatically. While `pocketFork` is set in `upstream.json`, the workflow keeps the speed fix pinned. When an npm release includes the fix, run `npm run refresh -- <version>` to return to npm and resume automatic pin updates.
