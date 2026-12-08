@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -170,7 +170,7 @@ test('new context, empty once, and compaction do not reuse an archived native bo
     const reset = await observe(store, [{ ...messages[0], timestamp: 100 }]);
     assert.equal(reset.epoch, 1);
     assert.notEqual(reset.boundary, initial.boundary);
-    assert.ok((await store.archived(12, reset.boundary)).every(marker => marker.epoch !== 0));
+    for await (const marker of store.archived(12, reset.boundary)) assert.notEqual(marker.epoch, 0);
     const compacted = await observe(store, [{ role: 'user', content: 'native summary', timestamp: 200 }]);
     assert.equal(compacted.epoch, 2);
     assert.notEqual(compacted.boundary, reset.boundary);
@@ -183,10 +183,10 @@ test('archived marker epochs and identities are validated before deriving a stat
     const archive = join(root, 'epochs', '12.0.json');
     for (const epoch of ['../../escape', -1, 9007199254740992]) {
         await writeFile(archive, JSON.stringify({ format: 2, ...current, epoch }));
-        await assert.rejects(store.archived(12, current.boundary), /Invalid context marker/);
+        await assert.rejects(store.archived(12, current.boundary).next(), /Invalid context marker/);
     }
     await writeFile(archive, JSON.stringify({ format: 2, ...current, epoch: 1 }));
-    await assert.rejects(store.archived(12, current.boundary), /Invalid archived context epoch/);
+    await assert.rejects(store.archived(12, current.boundary).next(), /Invalid archived context epoch/);
     assert.equal((await store.read(12)).epoch, 0, 'unsafe archives cannot replace the active pointer');
 });
 

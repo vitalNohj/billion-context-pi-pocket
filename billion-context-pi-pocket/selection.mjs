@@ -59,8 +59,7 @@ export async function selectContext({ epochs, stateDir, sid, messages, bridge, v
 
     // A new native boundary is final. No archive scanning, replay or alias repair can undo it.
     if (boundary.epoch === before.epoch && !derived && boundary.boundary && !selected?.blocks?.length) {
-        const markers = await epochs.archived(sid, boundary.boundary);
-        for (const marker of markers) {
+        for await (const marker of epochs.archived(sid, boundary.boundary)) {
             if (marker.epoch === boundary.epoch || !await epochs.fits(sid, marker, instances)) continue;
             const candidate = await stateAt(stateDir, sid, marker.epoch);
             if (!candidate) continue;

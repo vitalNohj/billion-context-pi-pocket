@@ -1,16 +1,23 @@
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, rename, unlink, readdir } from 'node:fs/promises';
+import { lstat, mkdir, open, opendir, rename, unlink, readdir } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join, parse, resolve, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const EMPTY_HEAD = 'live-0000000000000000';
 const HEX = /^[a-f0-9]{64}(?![\s\S])/;
 const HEAD = /^live-[a-f0-9]{16}(?![\s\S])/;
 const MAX_PROOF = 128 * 1024 * 1024;
+const MAX_MARKER = 4096;
+export const PROOF_GRACE_MS = 24 * 60 * 60 * 1000;
+const SWEEP_BATCH = 64;
 export const digest = prefix => createHash('sha256').update(JSON.stringify(prefix)).digest('hex');
 export const sameMarker = (a, b) => ['epoch', 'head', 'prefixLength', 'prefixHash', 'proof', 'boundary', 'generation', 'replayFloor'].every(key => a[key] === b[key]);
-// Reloaded helpers/wrappers share one commit line; never publish a stale observation over a native boundary.
+// Reloaded helpers/wrappers share commit lines per chat and per store.
 const lockKey = Symbol.for('billion-context-pi-pocket.context-commits');
+const gcKey = Symbol.for('billion-context-pi-pocket.proof-sweeps');
+// A hot upgrade from a pre-collection helper can leave readers and writers that do not take the store lock.
+const collection = globalThis[gcKey] ??= { enabled: !globalThis[lockKey], sweeps: new Map() };
 const commits = globalThis[lockKey] ??= new Map();
 async function commitLine(key, action) {
     const previous = commits.get(key) ?? Promise.resolve();
@@ -39,21 +46,29 @@ export async function directory(path, create) {
     }
     return true;
 }
-export async function boundedRead(target, maximum, label) {
+async function boundedOpen(target, maximum, label) {
     const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
         const info = await file.stat();
         if (!info.isFile() || info.size > maximum || info.nlink !== 1) throw new Error(`Unsafe ${label} file`);
-        const bytes = Buffer.alloc(info.size + 1);
+        return { file, length: info.size };
+    } catch (error) { await file.close(); throw error; }
+}
+async function readOpened({ file, length }, label) {
+    try {
+        const bytes = Buffer.alloc(length + 1);
         let size = 0;
         while (size < bytes.length) {
             const result = await file.read(bytes, size, bytes.length - size, null);
             if (!result.bytesRead) break;
             size += result.bytesRead;
         }
-        if (size > info.size) throw new Error(`Unsafe ${label} file size`);
+        if (size > length) throw new Error(`Unsafe ${label} file size`);
         return bytes.subarray(0, size).toString('utf8');
     } finally { await file.close(); }
+}
+export async function boundedRead(target, maximum, label) {
+    return readOpened(await boundedOpen(target, maximum, label), label);
 }
 async function atomic(target, content, signal) {
     signal?.throwIfAborted();
@@ -92,16 +107,86 @@ function markerValue(value) {
     if (hasProof && (!Number.isSafeInteger(value.prefixLength) || value.prefixLength < 0 || !HEX.test(value.prefixHash))) throw new Error('Invalid context-prefix proof');
     if (value.generation !== undefined && (!Number.isSafeInteger(value.generation) || value.generation < 0)) throw new Error('Invalid repair generation');
     if (value.replayFloor !== undefined && (!Number.isSafeInteger(value.replayFloor) || value.replayFloor < 0 || value.replayFloor > value.epoch)) throw new Error('Invalid context replay floor');
-    if (value.format === 2 && (!HEX.test(value.proof) || !HEX.test(value.boundary))) throw new Error('Invalid context-proof pointer');
+    if (value.format === 2 && (typeof value.proof !== 'string' || !HEX.test(value.proof)
+        || typeof value.boundary !== 'string' || !HEX.test(value.boundary))) throw new Error('Invalid context-proof pointer');
     return { epoch: value.epoch, head: value.head, ...(hasProof ? { prefixLength: value.prefixLength, prefixHash: value.prefixHash } : {}),
         ...(value.generation === undefined ? {} : { generation: value.generation }),
         ...(value.replayFloor === undefined ? {} : { replayFloor: value.replayFloor }),
         ...(value.format === 2 ? { proof: value.proof, boundary: value.boundary } : {}) };
 }
 
+const currentName = /^[1-9][0-9]*\.json(?![\s\S])/;
+const epochName = /^([1-9][0-9]*)\.([0-9]+)\.json(?![\s\S])/;
+const emptyRoots = () => ({ current: new Set(), epochs: new Set() });
+const proofFileHash = name => name.endsWith('.json') && HEX.test(name.slice(0, -5)) ? name.slice(0, -5) : undefined;
+const isRoot = (hash, roots) => roots.current.has(hash) || roots.epochs.has(hash);
+const readMarker = async path => markerValue(JSON.parse(await boundedRead(path, MAX_MARKER, 'context-marker')));
+
+/** All on-disk markers are roots, regardless of the chat's status. A bad marker aborts collection. */
+export async function proofRoots(root, roots = emptyRoots(), signal) {
+    for (const [folder, pattern, keep] of [[root, currentName, roots.current], [join(root, 'epochs'), epochName, roots.epochs]]) {
+        if (!await directory(folder, false)) continue;
+        for (const name of await readdir(folder)) {
+            signal?.throwIfAborted();
+            const match = pattern.exec(name);
+            if (!match) continue;
+            const marker = await readMarker(join(folder, name));
+            if (match[1] && name !== `${match[1]}.${marker.epoch}.json`) throw new Error('Invalid archived context epoch');
+            if (marker.proof) keep.add(marker.proof);
+        }
+    }
+    return roots;
+}
+async function entryStat(path) {
+    try { return await lstat(path); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+export async function* proofEntries(root, signal) {
+    const folder = join(root, 'proofs');
+    if (!await directory(folder, false)) return;
+    for await (const { name } of await opendir(folder)) {
+        signal?.throwIfAborted();
+        const info = await entryStat(join(folder, name));
+        if (info) yield { name, info };
+    }
+}
+export function proofDisposition(name, info, roots, cutoff) {
+    const hash = proofFileHash(name);
+    if (!hash || !info.isFile() || info.nlink !== 1 || info.size === 0 || info.size > MAX_PROOF) return 'unrecognized';
+    if (roots.current.has(hash)) return 'current';
+    if (roots.epochs.has(hash)) return 'epoch';
+    return info.mtimeMs >= cutoff ? 'recent' : 'toDelete';
+}
+export async function removeOrphanProof(root, name, roots, cutoff, signal) {
+    const hash = proofFileHash(name);
+    if (!hash || isRoot(hash, roots)) return;
+    const target = join(root, 'proofs', name);
+    const info = await entryStat(target);
+    if (!info || proofDisposition(name, info, roots, cutoff) !== 'toDelete') return;
+    signal?.throwIfAborted();
+    await unlink(target);
+    return info;
+}
+
+/** Make prior file renames durable before unlinking anything they used to reference. */
+export async function syncProofIndexes(root) {
+    for (const folder of [join(root, 'proofs'), join(root, 'epochs'), root]) {
+        if (!await directory(folder, false)) continue;
+        const handle = await open(folder, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+        try { await handle.sync(); }
+        finally { await handle.close(); }
+    }
+}
+
+function checkProofBinding(proof, id, marker) {
+    if (proof.format !== 1 || proof.conversationId !== String(id) || proof.epoch !== marker.epoch || proof.head !== marker.head
+        || proof.boundary !== marker.boundary || proof.replayFloor !== marker.replayFloor) throw new Error('Invalid context proof');
+}
+
 /** Request-message-only boundary witness. No unbounded native-head read is treated as request provenance. */
 export class ContextEpochStore {
     #lastProof;
+    #resolvedProofs = new WeakMap();
     constructor(root) { this.root = resolve(root); }
     file(id) {
         const value = String(id);
@@ -110,28 +195,35 @@ export class ContextEpochStore {
     }
     async read(id) {
         const target = this.file(id);
-        if (!await directory(this.root, false)) return { epoch: 0 };
-        let text;
-        try { text = await boundedRead(target, 4096, 'context-marker'); }
-        catch (error) { if (error.code === 'ENOENT') return { epoch: 0 }; throw error; }
-        const result = markerValue(JSON.parse(text));
-        if (result.proof) await this.#proof(id, result); // A missing/tampered object never falls back to a head-only proof.
-        return result;
+        return this.#resolveMarker(id, async () => {
+            if (!await directory(this.root, false)) return { epoch: 0 };
+            try { return await readMarker(target); }
+            catch (error) { if (error.code === 'ENOENT') return { epoch: 0 }; throw error; }
+        });
     }
-    async #proof(id, marker) {
-        const hash = marker.proof;
-        if (!hash) return undefined;
-        if (!HEX.test(hash)) throw new Error('Invalid context-proof pointer');
+    async #resolveMarker(id, resolveMarker) {
+        // Acquire the file handle before letting a collector unlink its name. Read the bytes off the lock.
+        const { marker, opened } = await commitLine(this.root, async () => {
+            const marker = await resolveMarker();
+            return { marker, opened: marker?.proof ? await this.#openProof(marker.proof) : undefined };
+        });
+        if (opened) this.#resolvedProofs.set(marker, { hash: marker.proof, proof: await this.#readProof(id, marker, opened) });
+        return marker;
+    }
+    async #openProof(hash) {
+        if (typeof hash !== 'string' || !HEX.test(hash)) throw new Error('Invalid context-proof pointer');
         const folder = join(this.root, 'proofs');
         if (!await directory(folder, false)) throw new Error('Missing context proof; explicit repair required');
-        const text = await boundedRead(join(folder, `${hash}.json`), MAX_PROOF, 'context-proof');
+        return boundedOpen(join(folder, `${hash}.json`), MAX_PROOF, 'context-proof');
+    }
+    async #readProof(id, marker, opened) {
+        const hash = marker.proof;
+        const text = await readOpened(opened, 'context-proof');
         if (createHash('sha256').update(text).digest('hex') !== hash) throw new Error('Context proof hash mismatch; explicit repair required');
-        // Consecutive boundary checks often read the same proof. Always verify the disk bytes
-        // and marker binding; only reuse private parsed data, without keeping it alive.
+        // Fresh resolutions always verify the disk bytes; reuse only already parsed, immutable data.
         const cached = this.#lastProof?.hash === hash ? this.#lastProof.value.deref() : undefined;
         const proof = cached ?? JSON.parse(text);
-        if (proof.format !== 1 || proof.conversationId !== String(id) || proof.epoch !== marker.epoch || proof.head !== marker.head
-            || proof.boundary !== marker.boundary || proof.replayFloor !== marker.replayFloor) throw new Error('Invalid context proof');
+        checkProofBinding(proof, id, marker);
         if (!cached) {
             if (!Array.isArray(proof.instances) || proof.instances.some(entry => !Array.isArray(entry) || entry.length !== 3
                 || typeof entry[0] !== 'string' || entry[0].length > 512 || typeof entry[1] !== 'string' || entry[1].length > 512 || !Number.isSafeInteger(entry[2]) || entry[2] <= 0)
@@ -140,55 +232,114 @@ export class ContextEpochStore {
         }
         return proof;
     }
-    async publish(id, next, instances, signal) {
-        await directory(this.root, true);
-        if (instances !== undefined) {
-            const proof = { format: 1, conversationId: String(id), epoch: next.epoch, head: next.head, boundary: next.boundary, instances,
-                ...(next.replayFloor === undefined ? {} : { replayFloor: next.replayFloor }) };
-            const text = JSON.stringify(proof);
+    async #publish(id, next, instances, signal) {
+        const proof = instances === undefined ? undefined : { format: 1, conversationId: String(id), epoch: next.epoch, head: next.head, boundary: next.boundary, instances,
+            ...(next.replayFloor === undefined ? {} : { replayFloor: next.replayFloor }) };
+        const text = proof && JSON.stringify(proof);
+        if (text) {
             if (Buffer.byteLength(text) > MAX_PROOF) throw new Error('Context proof too large');
             next.proof = createHash('sha256').update(text).digest('hex');
-            const folder = join(this.root, 'proofs');
-            await directory(folder, true);
-            const target = join(folder, `${next.proof}.json`);
-            try {
-                if (await boundedRead(target, MAX_PROOF, 'context-proof') !== text) throw new Error('Context proof hash mismatch');
-            } catch (error) {
-                if (error.code !== 'ENOENT') throw error;
-                await atomic(target, text, signal);
-            }
         }
-        const marker = { format: next.proof ? 2 : 1, ...next };
-        const target = this.file(id);
-        // Keep immutable proof objects and an epoch's last marker. No old ACP/checkpoint is ever deleted.
-        const archives = join(this.root, 'epochs');
-        await directory(archives, true);
-        await atomic(join(archives, `${id}.${next.epoch}.json`), JSON.stringify(marker), signal);
-        await atomic(target, JSON.stringify(marker) + '\n', signal); // Publish only after the proof exists.
-        return next;
+        return commitLine(this.root, async () => {
+            const sweep = collection.sweeps.get(this.root);
+            if (sweep) {
+                sweep.dirty = true;
+                // The scan need not see a moving pointer: protect every target published during it,
+                // including an old content-addressed object that this publish reuses.
+                if (next.proof) sweep.roots.current.add(next.proof);
+            }
+            await directory(this.root, true);
+            if (text) {
+                const folder = join(this.root, 'proofs');
+                await directory(folder, true);
+                const target = join(folder, `${next.proof}.json`);
+                try {
+                    if (await boundedRead(target, MAX_PROOF, 'context-proof') !== text) throw new Error('Context proof hash mismatch');
+                } catch (error) {
+                    if (error.code !== 'ENOENT') throw error;
+                    await atomic(target, text, signal);
+                }
+            }
+            const marker = { format: next.proof ? 2 : 1, ...next };
+            const archives = join(this.root, 'epochs');
+            await directory(archives, true);
+            await atomic(join(archives, `${id}.${next.epoch}.json`), JSON.stringify(marker), signal);
+            await atomic(this.file(id), JSON.stringify(marker) + '\n', signal); // A superseded proof loses its last root here, not on proof creation.
+            if (proof) this.#resolvedProofs.set(next, { hash: next.proof, proof });
+            return next;
+        });
     }
-    async archived(id, boundary) {
+    async *archived(id, boundary) {
         this.file(id);
         const folder = join(this.root, 'epochs');
-        if (!await directory(folder, false)) return [];
-        const markers = [];
-        for (const name of await readdir(folder)) {
-            if (!new RegExp(`^${id}\\.[0-9]+\\.json$`).test(name)) continue;
-            const value = JSON.parse(await boundedRead(join(folder, name), 4096, 'context-marker'));
-            const marker = markerValue(value);
-            if (name !== `${id}.${marker.epoch}.json`) throw new Error('Invalid archived context epoch');
-            if (value.format === 2 && marker.boundary === boundary) { await this.#proof(id, marker); markers.push(marker); }
+        if (!await directory(folder, false)) return;
+        const candidates = (await readdir(folder)).flatMap(name => {
+            const match = epochName.exec(name);
+            return match?.[1] === String(id) ? [{ name, epoch: Number(match[2]) }] : [];
+        }).sort((a, b) => b.epoch - a.epoch);
+        // Resolve one proof at a time. The caller can stop after the first usable epoch.
+        for (const { name } of candidates) {
+            const resolved = await this.#resolveMarker(id, async () => {
+                const marker = await readMarker(join(folder, name));
+                if (name !== `${id}.${marker.epoch}.json`) throw new Error('Invalid archived context epoch');
+                if (marker.proof && marker.boundary === boundary) return marker;
+            });
+            if (resolved) yield resolved;
         }
-        return markers.sort((a, b) => b.epoch - a.epoch);
     }
     async fits(id, marker, instances) {
-        const proof = await this.#proof(id, marker);
-        return proof !== undefined && contains(proof.instances, multiset(instances));
+        if (!marker.proof) return false;
+        const snapshot = this.#resolvedProofs.get(marker);
+        // A resolved marker can outlive the pointer in its index. Keep its validated proof only as long as the marker lives.
+        const proof = snapshot?.hash === marker.proof ? snapshot.proof
+            : await this.#readProof(id, marker, await commitLine(this.root, () => this.#openProof(marker.proof)));
+        checkProofBinding(proof, id, marker);
+        return contains(proof.instances, multiset(instances));
+    }
+    async collectProofs({ cutoff = Date.now() - PROOF_GRACE_MS, signal } = {}) {
+        if (!collection.enabled) throw new Error('Restart Pi Pocket to enable proof collection after upgrading from an older add-on');
+        const sweep = { roots: emptyRoots(), dirty: true };
+        const started = await commitLine(this.root, () => {
+            if (collection.sweeps.has(this.root)) return false;
+            collection.sweeps.set(this.root, sweep);
+            return true;
+        });
+        if (!started) return;
+        const result = { count: 0, bytes: 0 };
+        const names = [];
+        const removeBatch = async () => {
+            if (!names.length) return;
+            await commitLine(this.root, async () => {
+                signal?.throwIfAborted();
+                if (sweep.dirty) {
+                    await syncProofIndexes(this.root);
+                    sweep.dirty = false;
+                }
+                for (const name of names) {
+                    const info = await removeOrphanProof(this.root, name, sweep.roots, cutoff, signal);
+                    if (info) { result.count++; result.bytes += info.size; }
+                }
+            });
+            names.length = 0;
+        };
+        try {
+            await proofRoots(this.root, sweep.roots, signal);
+            let scanned = 0;
+            for await (const { name, info } of proofEntries(this.root, signal)) {
+                if (proofDisposition(name, info, sweep.roots, cutoff) === 'toDelete') names.push(name);
+                if (++scanned % SWEEP_BATCH === 0) {
+                    await removeBatch();
+                    await delay(5, undefined, { signal }); // Keep I/O pressure and time on the store lock bounded.
+                }
+            }
+            await removeBatch();
+            return result;
+        } finally { collection.sweeps.delete(this.root); }
     }
     async observe(id, head, reset = false, prefix, options = {}) {
-        return commitLine(this.file(id), () => this.observeLocked(id, head, reset, prefix, options));
+        return commitLine(this.file(id), () => this.#observeLocked(id, head, reset, prefix, options));
     }
-    async observeLocked(id, head, reset, prefix, options) {
+    async #observeLocked(id, head, reset, prefix, options) {
         const previous = await this.read(id);
         if (options.expected && !sameMarker(previous, options.expected)) throw new Error('Context changed while preparing request; retry with current context');
         if (prefix !== undefined && (!Array.isArray(prefix) || prefix.some(value => typeof value !== 'string' || value.length > 512))) throw new Error('Invalid context prefix');
@@ -203,7 +354,7 @@ export class ContextEpochStore {
             const split = value.lastIndexOf(':');
             return [value.slice(0, split), value.slice(split + 1)];
         }));
-        const old = await this.#proof(id, previous);
+        const old = this.#resolvedProofs.get(previous)?.proof;
         let verified = false;
         let legacyBoundary = false;
         if (!reset && instances !== undefined && old) verified = contains(old.instances, instances);
@@ -237,18 +388,18 @@ export class ContextEpochStore {
         if (!changed && old && instances && digest(old.instances) === digest(instances)) return previous;
         if (previous.epoch === epoch && previous.head === anchor && prefix === undefined) return previous;
         const replayFloor = changed && prefix !== undefined ? epoch : previous.replayFloor;
-        return this.publish(id, { epoch, head: anchor, ...proof, ...(!changed && previous.generation !== undefined ? { generation: previous.generation } : {}),
+        return this.#publish(id, { epoch, head: anchor, ...proof, ...(!changed && previous.generation !== undefined ? { generation: previous.generation } : {}),
             ...(replayFloor === undefined ? {} : { replayFloor }), ...(instances ? { boundary } : {}) }, instances, options.signal);
     }
     /** A proven derived state selects a fresh epoch but retains its native boundary witness. */
     async repair(id, epoch, prefix, instances, signal, expected) {
-        return commitLine(this.file(id), () => this.repairLocked(id, epoch, prefix, instances, signal, expected));
+        return commitLine(this.file(id), () => this.#repairLocked(id, epoch, prefix, instances, signal, expected));
     }
-    async repairLocked(id, epoch, prefix, instances, signal, expected) {
+    async #repairLocked(id, epoch, prefix, instances, signal, expected) {
         const previous = await this.read(id);
         if (expected && !sameMarker(previous, expected)) throw new Error('Context changed during repair; retry required');
         if (!Number.isSafeInteger(epoch) || epoch <= previous.epoch || !previous.boundary) throw new Error('Invalid context repair epoch');
-        return this.publish(id, { epoch, head: previous.head, boundary: previous.boundary, prefixLength: prefix.length, prefixHash: digest(prefix),
+        return this.#publish(id, { epoch, head: previous.head, boundary: previous.boundary, prefixLength: prefix.length, prefixHash: digest(prefix),
             ...(previous.replayFloor === undefined ? {} : { replayFloor: previous.replayFloor }) }, multiset(instances), signal);
     }
 }
