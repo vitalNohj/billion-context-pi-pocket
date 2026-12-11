@@ -141,10 +141,13 @@ test("installs billion-context-pi's tools and prompt under the default name", { 
         extension.sections.map((s: any) => s.key),
         ["billion_context"],
     );
-    assert.ok(
-        extension.tools.filter((t: any) => t.name !== "decompress").every((t: any) => t.annotations?.readOnlyHint === true),
-        "context-only tools remain read-only",
+    assert.deepEqual(
+        extension.tools.filter((t: any) => t.annotations?.readOnlyHint === true).map((t: any) => t.name).sort(),
+        ["acp_cache", "acp_status", "search_context"],
     );
+    const compress = extension.tools.find((tool: any) => tool.name === "compress");
+    assert.equal(compress.annotations.readOnlyHint, false, "a tool that saves compression state is not read-only");
+    assert.equal(compress.replay, "unsafe", "compression must not repeat after a crash");
     const decompress = extension.tools.find((tool: any) => tool.name === "decompress");
     assert.equal(decompress.annotations.readOnlyHint, false, "a file-capable tool must not promise to be read-only");
     assert.equal(decompress.replay, "unsafe", "a requested file write cannot repeat after a crash");
@@ -158,16 +161,21 @@ test("marks every context tool for all subagents", { skip }, () => {
     }
 });
 
-test("compression keeps working in plan mode, where Pi Pocket lets read-only tools run", { skip }, async () => {
-    const { context, newSession, say, owner, modelTexts } = h;
+test("plan mode blocks compression until the plan is approved", { skip }, async () => {
+    const { context, newSession, say, owner } = h;
     const id = await newSession(app);
     await app.commands.setPlan(id, owner(app), true);
     await say(app, id, "read A");
     await say(app, id, "fold A");
-    const said = (await modelTexts(app, id)).join("\n");
-    assert.doesNotMatch(said, /Plan mode is on: The compress tool/);
-    assert.equal(state(id).blocks.length, 1, "the compress call ran");
+    const history = (await (await app.harness.conversation(id, context)).context(context)).messages;
+    const results = history.filter((message: any) => message.role === "toolResult" && message.toolName === "compress");
+    assert.equal(results.length, 1);
+    assert.equal(results[0].isError, true);
+    assert.match(textOf(results), /Plan mode is on: The compress tool can change things/);
+    assert.equal(existsSync(stateFile(id)) ? state(id).blocks.length : 0, 0, "the blocked call saved no compression");
     await app.commands.approvePlan(id, owner(app));
+    await say(app, id, "fold A");
+    assert.equal(state(id).blocks.length, 1, "the compress call ran after approval");
 });
 
 test("forks recover only the compression made before their fork point", { skip }, async () => {
