@@ -338,7 +338,7 @@ test('real artifact hook, warm short-state kernel, fresh repair key, second requ
     assert.match(text([restored]), /KNOWN_RESULT_FACT/);
     const beforeCache = readFileSync(f.file());
     await f.execute('acp_cache', {});
-    assert.deepEqual(readFileSync(f.file()), beforeCache, 'accounting is read-only');
+    assert.deepEqual(readFileSync(f.file()), beforeCache, 'accounting leaves the already recovered sidecar unchanged');
     await f.before(modern);
     f.reload();
     await f.before(modern);

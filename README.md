@@ -111,7 +111,7 @@ The model keeps the upstream tools and their argument schemas:
 
 An explicit `decompress({ blockId, toFile })` is **one model call**. Our extension restores the text into its own temporary working file and invokes Pocket's normal `write` tool internally. The requested destination goes through Pocket's normal file guard, plan-mode policy, approvals, cancellation, and result handling. The model does not need to remember a follow-up write call. Temporary bridge files are removed afterwards.
 
-`compress` saves compression state and `decompress` can write files. Neither is marked read-only, so Pocket blocks both in plan mode, even when a `decompress` call would have requested inline output. `search_context`, `acp_status`, and `acp_cache` remain available in plan mode. A chat switched off still rejects new compression.
+Pocket blocks all five tools in Plan mode. `compress` saves compression state, and `decompress` can write files, so Pocket blocks it even for inline output. `search_context`, `acp_status`, and `acp_cache` can save compression recovered from conversation history. All five tools work after plan approval. A chat switched off still rejects new compression.
 
 BCP's own automatic decompression output can use `~/.cache/pi/acp-decompress/`. Explicit destinations retain upstream's restrictions to temporary/cache locations; they are additionally checked by Pocket's normal file tool. No decompression export uploads chat text anywhere.
 
