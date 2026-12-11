@@ -332,18 +332,15 @@ type PiTool = {
     execute(toolCallId: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: any): Promise<any>;
 };
 
-const READ_ONLY_TOOLS = new Set(["search_context", "acp_status", "acp_cache"]);
+const PLAN_BLOCKED_TOOLS = new Set(["compress", "decompress", "search_context", "acp_status", "acp_cache"]);
 
 /** Pocket uses readOnlyHint to decide whether a tool can run in plan mode. */
 function annotationsOf(tool: PiTool): { annotations?: Record<string, unknown> } {
-    // Compression saves state. Decompression can write files, even when a requested export is itself guarded.
-    if (tool.name === "compress" || tool.name === "decompress") {
+    // Compression saves state, decompression can write files, and lookups can save recovered compression.
+    if (PLAN_BLOCKED_TOOLS.has(tool.name)) {
         return { annotations: { ...tool.annotations, readOnlyHint: false } };
     }
-    if (!READ_ONLY_TOOLS.has(tool.name)) {
-        return tool.annotations === undefined ? {} : { annotations: tool.annotations };
-    }
-    return { annotations: { ...tool.annotations, readOnlyHint: true } };
+    return tool.annotations === undefined ? {} : { annotations: tool.annotations };
 }
 
 /**
@@ -598,7 +595,7 @@ export function createBridge(host: Host, bcp: any, version: string, options: Bri
     const durableTools = tools.map((tool) =>
         defineTool({
             name: tool.name,
-            description: tool.description,
+            description: tool.name === "acp_cache" ? tool.description.replace(/ Read-only\.$/, "") : tool.description,
             parameters: tool.parameters,
             ...annotationsOf(tool),
             // Compression changes state; decompression can save a requested file. Neither may repeat after a crash.

@@ -29,6 +29,11 @@ let mod: any;
 let model: any;
 let requestCount = 0;
 const CHECKPOINT_KEY = "pocketBcpCheckpoint";
+const lookupArgs = {
+    search_context: { query: "OLD_LOG_A" },
+    acp_status: { scope: "compressed" },
+    acp_cache: {},
+};
 
 if (skip === false) {
     h = await import(join(pocketDir!, "test", "helpers.ts"));
@@ -54,6 +59,11 @@ if (skip === false) {
         const requestedDecompression = /decompress-json:(\{[^\n]*\})/.exec(text);
         if (role === "user" && requestedDecompression) {
             return call("decompress", JSON.parse(requestedDecompression[1]));
+        }
+        const lookup = /lookup (search_context|acp_status|acp_cache)\b/.exec(text);
+        if (role === "user" && lookup) {
+            const name = lookup[1] as keyof typeof lookupArgs;
+            return call(name, lookupArgs[name]);
         }
         if (role === "user" && /read ([AB])/.test(text)) {
             return call("read", { path: join(work, `${/read ([AB])/.exec(text)![1]}.log`) });
@@ -141,15 +151,14 @@ test("installs billion-context-pi's tools and prompt under the default name", { 
         extension.sections.map((s: any) => s.key),
         ["billion_context"],
     );
-    assert.deepEqual(
-        extension.tools.filter((t: any) => t.annotations?.readOnlyHint === true).map((t: any) => t.name).sort(),
-        ["acp_cache", "acp_status", "search_context"],
-    );
+    for (const tool of extension.tools) {
+        assert.equal(tool.annotations?.readOnlyHint, false, `${tool.name} can write state or files`);
+    }
+    const cache = extension.tools.find((tool: any) => tool.name === "acp_cache");
+    assert.doesNotMatch(cache.description, /read-only/i);
     const compress = extension.tools.find((tool: any) => tool.name === "compress");
-    assert.equal(compress.annotations.readOnlyHint, false, "a tool that saves compression state is not read-only");
     assert.equal(compress.replay, "unsafe", "compression must not repeat after a crash");
     const decompress = extension.tools.find((tool: any) => tool.name === "decompress");
-    assert.equal(decompress.annotations.readOnlyHint, false, "a file-capable tool must not promise to be read-only");
     assert.equal(decompress.replay, "unsafe", "a requested file write cannot repeat after a crash");
     assert.deepEqual(Object.keys(decompress.parameters.properties).sort(), ["blockId", "full", "inline", "toFile"]);
 });
@@ -177,6 +186,37 @@ test("plan mode blocks compression until the plan is approved", { skip }, async 
     await say(app, id, "fold A");
     assert.equal(state(id).blocks.length, 1, "the compress call ran after approval");
 });
+
+for (const [name, output] of [
+    ["search_context", /No matches for .*OLD_LOG_A/],
+    ["acp_status", /COMPRESSED .*0 blocks/],
+    ["acp_cache", /cache.*report/i],
+] as const) {
+    test(`plan mode blocks ${name} until the plan is approved`, { skip }, async () => {
+        const { context, newSession, say, owner } = h;
+        const id = await newSession(app);
+        await app.commands.setPlan(id, owner(app), true);
+        await say(app, id, "read A");
+        const conversation = await app.harness.conversation(id, context);
+        const results = async () => (await conversation.context(context)).messages.filter(
+            (message: any) => message.role === "toolResult" && message.toolName === name,
+        );
+
+        await say(app, id, `lookup ${name}`);
+        const blocked = await results();
+        assert.equal(blocked.length, 1);
+        assert.equal(blocked[0].isError, true);
+        assert.ok(textOf(blocked).includes(`Plan mode is on: The ${name} tool can change things`), textOf(blocked));
+        assert.equal(existsSync(stateFile(id)) ? state(id).blocks.length : 0, 0, "the blocked call saved no compression");
+
+        await app.commands.approvePlan(id, owner(app));
+        await say(app, id, `lookup ${name}`);
+        const afterApproval = await results();
+        assert.equal(afterApproval.length, 2);
+        assert.notEqual(afterApproval[1].isError, true, textOf([afterApproval[1]]));
+        assert.match(textOf([afterApproval[1]]), output);
+    });
+}
 
 test("forks recover only the compression made before their fork point", { skip }, async () => {
     const { context, newSession, say } = h;
