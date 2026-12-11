@@ -332,20 +332,15 @@ type PiTool = {
     execute(toolCallId: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: any): Promise<any>;
 };
 
-/**
- * Tools that only change what the model sees of the conversation, never files, commands, or anything outside it, so
- * Pocket's plan mode may run them. The delegate tools start subagents and stay blocked there.
- */
-const CONTEXT_ONLY = new Set(["compress", "search_context", "acp_status", "acp_cache"]);
+const READ_ONLY_TOOLS = new Set(["search_context", "acp_status", "acp_cache"]);
 
-/** The tool's own annotations, marked read-only when it only changes the model's view (Pocket's plan mode reads it). */
+/** Pocket uses readOnlyHint to decide whether a tool can run in plan mode. */
 function annotationsOf(tool: PiTool): { annotations?: Record<string, unknown> } {
-    // A requested export calls Pocket's write tool. Do not promise that this tool is read-only, even when that write
-    // is itself guarded. Pocket currently checks the outer tool before it can make a nested call.
-    if (tool.name === "decompress") {
+    // Compression saves state. Decompression can write files, even when a requested export is itself guarded.
+    if (tool.name === "compress" || tool.name === "decompress") {
         return { annotations: { ...tool.annotations, readOnlyHint: false } };
     }
-    if (!CONTEXT_ONLY.has(tool.name)) {
+    if (!READ_ONLY_TOOLS.has(tool.name)) {
         return tool.annotations === undefined ? {} : { annotations: tool.annotations };
     }
     return { annotations: { ...tool.annotations, readOnlyHint: true } };

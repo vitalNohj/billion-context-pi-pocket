@@ -69,7 +69,7 @@ type Host = {
 type Pin = { version: string; tarball: string; integrity: string; archiveBytes?: number; unpackedBytes?: number; executableFiles: Record<string, string> };
 type Profile = { enabled: boolean; offBehavior?: OffBehavior };
 const TOOL_NAMES = ["compress", "decompress", "search_context", "acp_status", "acp_cache"];
-const CONTEXT_ONLY = new Set(["compress", "search_context", "acp_status", "acp_cache"]);
+const READ_ONLY_TOOLS = new Set(["search_context", "acp_status", "acp_cache"]);
 const offBehavior = (value: unknown): value is OffBehavior => value === "keep-summaries" || value === "restore-history";
 const RETENTION = {
     more: { minPercent: 40, growthTokens: 300_000 },
@@ -344,7 +344,7 @@ export default function billionContextPiPocket(host: Host, web?: any) {
             return value.extension.tools.find((candidate: any) => candidate.name === tool.name).execute(params, api, context);
         },
     }), {
-        annotations: { ...tool.annotations, readOnlyHint: CONTEXT_ONLY.has(tool.name) },
+        annotations: { ...tool.annotations, readOnlyHint: READ_ONLY_TOOLS.has(tool.name) },
         subagents: "always" as const,
     }));
     const generation = hook(GenerationTask, {
