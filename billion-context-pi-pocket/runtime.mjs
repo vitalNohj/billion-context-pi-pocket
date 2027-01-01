@@ -568,7 +568,10 @@ async function moveRecoveryObject(source, destination, expected, guards) {
         || !destinationNow || !sameObject(reservation[0].stat, destinationNow)) {
       throw new Error('Runtime recovery source or destination changed');
     }
-    // The destination is an exclusive, empty reservation. This does not follow a final symlink.
+    // Windows cannot rename a directory onto an existing directory, not even an empty one. Remove
+    // the empty reservation first: rmdir refuses a directory with content, and the rename refuses a new directory.
+    if (process.platform === 'win32' && expected.isDirectory()) await removeOwned(reservation);
+    // Otherwise the destination is an exclusive, empty reservation. This does not follow a final symlink.
     await fs.rename(source, destination);
   } catch (error) {
     try { await removeOwned(reservation); } catch (cleanupError) {
